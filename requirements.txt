@@ -1,0 +1,8 @@
+pandas
+openpyxl
+selenium
+webdriver-manager
+requests
+beautifulsoup4
+PyMuPDF
+lxml
