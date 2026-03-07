@@ -4,9 +4,68 @@ on:
   workflow_dispatch:
 
 jobs:
-  collect:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    outputs:
+      matrix: ${{ steps.make_matrix.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas openpyxl
+
+      - name: Build batch matrix
+        id: make_matrix
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import pandas as pd
+
+          file = "GCP教育研究_最终数据模板.xlsx"
+          df = pd.read_excel(file, sheet_name="01_院校专业筛查主表")
+          df = df[df["院校名称"].notna() & df["专业名称"].notna()].copy()
+
+          batch_size = 30
+          total = len(df)
+          batch_count = math.ceil(total / batch_size)
+
+          batches = []
+          for i in range(batch_count):
+              start_row = i * batch_size
+              end_row = min((i + 1) * batch_size, total)
+              batches.append({
+                  "batch_id": i + 1,
+                  "start_row": start_row,
+                  "batch_size": batch_size,
+                  "end_row": end_row
+              })
+
+          matrix = {"include": batches}
+          with open("matrix.json", "w", encoding="utf-8") as f:
+              json.dump(matrix, f, ensure_ascii=False)
+
+          print(json.dumps(matrix, ensure_ascii=False))
+          PY
+
+          echo "matrix=$(cat matrix.json)" >> $GITHUB_OUTPUT
+
+  collect:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -29,22 +88,99 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run pipeline
+      - name: Run batch
         env:
           PYTHONUNBUFFERED: "1"
+          START_ROW: ${{ matrix.start_row }}
+          BATCH_SIZE: ${{ matrix.batch_size }}
+          OUTPUT_FILE: batch_${{ matrix.batch_id }}.xlsx
+          ARTIFACTS_DIR: artifacts_batch_${{ matrix.batch_id }}
         run: |
+          echo "Running batch ${{ matrix.batch_id }}: rows ${{ matrix.start_row }} to ${{ matrix.end_row }}"
           python main.py
 
-      - name: Upload Excel result
+      - name: Upload batch result
         uses: actions/upload-artifact@v4
         with:
-          name: GCP教育研究_自动补充结果
-          path: GCP教育研究_最终数据模板_自动补充版.xlsx
+          name: batch_${{ matrix.batch_id }}_excel
+          path: batch_${{ matrix.batch_id }}.xlsx
           retention-days: 30
 
-      - name: Upload raw evidence package
+      - name: Upload batch artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: GCP教育研究_原始证据包
-          path: artifacts/
+          name: batch_${{ matrix.batch_id }}_artifacts
+          path: artifacts_batch_${{ matrix.batch_id }}/
+          retention-days: 30
+
+  merge:
+    needs: collect
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all batch excels
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_artifacts
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas openpyxl
+
+      - name: Merge batch files
+        run: |
+          python - <<'PY'
+          import glob
+          import pandas as pd
+
+          batch_files = sorted(glob.glob("downloaded_artifacts/batch_*_excel/*.xlsx"))
+          if not batch_files:
+              raise SystemExit("No batch excel files found.")
+
+          df01_all = []
+          df02_all = []
+          df03_all = []
+
+          for f in batch_files:
+              try:
+                  df01 = pd.read_excel(f, sheet_name="01_院校专业筛查主表")
+                  df02 = pd.read_excel(f, sheet_name="02_GCP证据提取表")
+                  df03 = pd.read_excel(f, sheet_name="03_学校专业最终判定表")
+                  df01_all.append(df01)
+                  df02_all.append(df02)
+                  df03_all.append(df03)
+              except Exception as e:
+                  print(f"Skip {f}: {e}")
+
+          out01 = pd.concat(df01_all, ignore_index=True).drop_duplicates()
+          out02 = pd.concat(df02_all, ignore_index=True).drop_duplicates(
+              subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]
+          )
+          out03 = pd.concat(df03_all, ignore_index=True).drop_duplicates(
+              subset=["院校名称", "专业名称"]
+          )
+
+          output = "GCP教育研究_最终数据模板_自动补充版_合并.xlsx"
+          with pd.ExcelWriter(output, engine="openpyxl") as writer:
+              out01.to_excel(writer, sheet_name="01_院校专业筛查主表", index=False)
+              out02.to_excel(writer, sheet_name="02_GCP证据提取表", index=False)
+              out03.to_excel(writer, sheet_name="03_学校专业最终判定表", index=False)
+
+          print(f"Merged file created: {output}")
+          PY
+
+      - name: Upload merged result
+        uses: actions/upload-artifact@v4
+        with:
+          name: GCP教育研究_自动补充结果_合并版
+          path: GCP教育研究_最终数据模板_自动补充版_合并.xlsx
           retention-days: 30
