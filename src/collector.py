@@ -17,7 +17,6 @@ def build_queries(university_name: str, major_name: str):
 class BrowserCollector:
     def __init__(self):
         self.playwright = sync_playwright().start()
-        # 增加极其严格的防崩溃和伪装参数
         self.browser = self.playwright.chromium.launch(
             headless=True,
             args=[
@@ -38,16 +37,17 @@ class BrowserCollector:
         self.playwright.stop()
 
     def search(self, query: str, top_n: int = 8):
-        # 直接拼接查询网址，绕过主页的输入框寻找环节
+        # 极简直达模式，彻底跳过任何主页和输入框动作
         url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
         try:
-            self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            # 去往直接包含搜索结果的网址
+            self.page.goto(url, wait_until="domcontentloaded", timeout=20000)
             
-            # 等待结果框出现（增加容错：如果没找到结果框，不直接崩溃，而是继续往下走）
+            # 等待结果出现，最多等 8 秒。如果没等到，不报错退出，而是直接向下执行
             try:
-                self.page.wait_for_selector(".result__body", timeout=10000)
+                self.page.wait_for_selector(".result__body", timeout=8000)
             except Exception:
-                pass # 忽略没搜到结果的超时，让 BS4 自己去解析空页面
+                pass
             
             html = self.page.content()
             soup = BeautifulSoup(html, "lxml")
@@ -60,7 +60,7 @@ class BrowserCollector:
                 title = a_tag.get_text(" ", strip=True)
                 href = a_tag.get("href", "")
                 
-                # 穿透提取真实的高校 URL
+                # 解析真实的跳转链接
                 if "uddg=" in href:
                     try:
                         href = unquote(href.split("uddg=")[1].split("&")[0])
@@ -73,17 +73,17 @@ class BrowserCollector:
                     "url": href,
                     "snippet": snippet,
                 })
-            time.sleep(1.5)  # 礼貌延迟
+            time.sleep(1.5)  # 礼貌性延迟，防止封IP
             return rows
         except Exception as e:
-            print(f"搜索拦截或超时 [{query}]: {e}")
+            print(f"搜索发生异常 [{query}]: {e}")
             return []
 
     def fetch_page_text(self, url: str):
         try:
             if url.startswith("//"):
                 url = "https:" + url
-            self.page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
             html = self.page.content()
             soup = BeautifulSoup(html, "lxml")
             text = soup.get_text(" ", strip=True)
