@@ -346,7 +346,8 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
 
             try:
                 _, page_records, pdf_records = collect_for_school(driver, school, major, top_n=6)
-print(f"[PIPELINE] school={school} major={major} page_records={len(page_records)} pdf_records={len(pdf_records)}")
+                print(f"[PIPELINE] school={school} major={major} page_records={len(page_records)} pdf_records={len(pdf_records)}")
+
                 page_records_all.extend(page_records)
 
                 update_screening_row(df01, i, page_records)
