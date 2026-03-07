@@ -1,4 +1,4 @@
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, quote
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
 import time
@@ -38,13 +38,16 @@ class BrowserCollector:
         self.playwright.stop()
 
     def search(self, query: str, top_n: int = 8):
-        # 启用无反爬虫防御的纯净版搜索引擎
-        url = "https://html.duckduckgo.com/html/"
+        # 直接拼接查询网址，绕过主页的输入框寻找环节
+        url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
         try:
             self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            self.page.fill("input[name='q']", query)
-            self.page.click("input[type='submit']")
-            self.page.wait_for_selector(".result__body", timeout=15000)
+            
+            # 等待结果框出现（增加容错：如果没找到结果框，不直接崩溃，而是继续往下走）
+            try:
+                self.page.wait_for_selector(".result__body", timeout=10000)
+            except Exception:
+                pass # 忽略没搜到结果的超时，让 BS4 自己去解析空页面
             
             html = self.page.content()
             soup = BeautifulSoup(html, "lxml")
