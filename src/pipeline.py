@@ -1,4 +1,5 @@
 import os
+import json
 import uuid
 import traceback
 import pandas as pd
@@ -51,6 +52,30 @@ def load_template(input_file):
     ])
 
     return xls.sheet_names, df01, df02, df03
+
+
+def make_key(df, school_col="院校名称", major_col="专业名称"):
+    return (
+        df[school_col].fillna("").astype(str).str.strip()
+        + "||"
+        + df[major_col].fillna("").astype(str).str.strip()
+    )
+
+
+def slice_batch_tables(df01_full, df03_full, start_row=0, batch_size=None):
+    if batch_size is not None:
+        df01_batch = df01_full.iloc[start_row:start_row + batch_size].copy()
+    elif start_row > 0:
+        df01_batch = df01_full.iloc[start_row:].copy()
+    else:
+        df01_batch = df01_full.copy()
+
+    keys = set(make_key(df01_batch).tolist())
+    df03_batch = df03_full[make_key(df03_full).isin(keys)].copy()
+
+    df01_batch = df01_batch.reset_index(drop=True)
+    df03_batch = df03_batch.reset_index(drop=True)
+    return df01_batch, df03_batch
 
 
 def update_screening_row(df01, i, page_records):
@@ -159,8 +184,8 @@ def build_evidence_rows(df01_row, page_records, pdf_text_records):
 
 def update_summary(df03, df02):
     for i in range(len(df03)):
-        school = str(df03.at[i, "院校名称"])
-        major = str(df03.at[i, "专业名称"])
+        school = str(df03.at[i, "院校名称"]).strip()
+        major = str(df03.at[i, "专业名称"]).strip()
         group = df02[(df02["院校名称"] == school) & (df02["专业名称"] == major)].copy()
 
         if group.empty:
@@ -212,38 +237,118 @@ def save_csv_checkpoints(artifacts_dir, df01, df02, df03, page_records_all, pdf_
     )
 
 
+def state_file_path(artifacts_dir):
+    return os.path.join(artifacts_dir, "logs", "checkpoint_state.json")
+
+
+def load_json(path, default):
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return default
+
+
+def save_state(artifacts_dir, state):
+    ensure_dir(os.path.join(artifacts_dir, "logs"))
+    with open(state_file_path(artifacts_dir), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def load_existing_batch_checkpoint(artifacts_dir):
+    tables_dir = os.path.join(artifacts_dir, "tables")
+    df01_path = os.path.join(tables_dir, "df01_checkpoint.csv")
+    df02_path = os.path.join(tables_dir, "df02_checkpoint.csv")
+    df03_path = os.path.join(tables_dir, "df03_checkpoint.csv")
+    page_path = os.path.join(tables_dir, "page_records.csv")
+    pdf_path = os.path.join(tables_dir, "pdf_records.csv")
+    err_path = os.path.join(tables_dir, "error_records.csv")
+
+    if not (os.path.exists(df01_path) and os.path.exists(df02_path) and os.path.exists(df03_path)):
+        return None
+
+    df01 = pd.read_csv(df01_path, dtype=str).fillna("")
+    df02 = pd.read_csv(df02_path, dtype=str).fillna("")
+    df03 = pd.read_csv(df03_path, dtype=str).fillna("")
+
+    page_records_all = []
+    pdf_text_records_all = []
+    error_rows = []
+
+    if os.path.exists(page_path):
+        page_records_all = pd.read_csv(page_path, dtype=str).fillna("").to_dict("records")
+    if os.path.exists(pdf_path):
+        pdf_text_records_all = pd.read_csv(pdf_path, dtype=str).fillna("").to_dict("records")
+    if os.path.exists(err_path):
+        error_rows = pd.read_csv(err_path, dtype=str).fillna("").to_dict("records")
+
+    state = load_json(state_file_path(artifacts_dir), {})
+
+    return df01, df02, df03, page_records_all, pdf_text_records_all, error_rows, state
+
+
 def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size=None):
     ensure_dir(artifacts_dir)
     ensure_dir(os.path.join(artifacts_dir, "pdfs"))
     ensure_dir(os.path.join(artifacts_dir, "tables"))
     ensure_dir(os.path.join(artifacts_dir, "logs"))
 
-    sheet_names, df01, df02, df03 = load_template(input_file)
+    sheet_names, df01_full, df02_full, df03_full = load_template(input_file)
+    df01_batch_init, df03_batch_init = slice_batch_tables(df01_full, df03_full, start_row=start_row, batch_size=batch_size)
 
-    if batch_size is not None:
-        df01 = df01.iloc[start_row:start_row + batch_size].copy()
-    elif start_row > 0:
-        df01 = df01.iloc[start_row:].copy()
+    existing = load_existing_batch_checkpoint(artifacts_dir)
+    if existing is not None:
+        df01, df02, df03, page_records_all, pdf_text_records_all, error_rows, state = existing
+        df01 = ensure_columns(df01, list(df01_batch_init.columns))
+        df02 = ensure_columns(df02, list(df02_full.columns))
+        df03 = ensure_columns(df03, list(df03_batch_init.columns))
+        next_index = int(state.get("next_index", 0))
+    else:
+        df01 = df01_batch_init.copy()
+        df02 = df02_full.iloc[0:0].copy()
+        df03 = df03_batch_init.copy()
+        page_records_all = []
+        pdf_text_records_all = []
+        error_rows = []
+        next_index = 0
+        state = {
+            "status": "running",
+            "start_row": int(start_row),
+            "batch_size": int(batch_size) if batch_size is not None else None,
+            "total_rows": int(len(df01)),
+            "next_index": 0,
+            "processed_rows": 0,
+            "last_completed_school": "",
+            "last_completed_major": ""
+        }
+        save_state(artifacts_dir, state)
 
-    driver = init_driver()
+    if len(df01) == 0:
+        state["status"] = "completed"
+        save_state(artifacts_dir, state)
+        save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03)
+        save_csv_checkpoints(artifacts_dir, df01, df02, df03, page_records_all, pdf_text_records_all, error_rows)
+        return
 
-    pdf_text_records_all = []
-    page_records_all = []
-    error_rows = []
+    driver = None
 
     try:
-        for i in range(len(df01)):
-            school = str(df01.at[df01.index[i], "院校名称"]).strip()
-            major = str(df01.at[df01.index[i], "专业名称"]).strip()
+        driver = init_driver()
+
+        for i in range(next_index, len(df01)):
+            school = str(df01.at[i, "院校名称"]).strip()
+            major = str(df01.at[i, "专业名称"]).strip()
 
             if not school or not major:
+                state["next_index"] = i + 1
+                state["processed_rows"] = i + 1
+                save_state(artifacts_dir, state)
                 continue
 
             try:
                 _, page_records, pdf_records = collect_for_school(driver, school, major, top_n=6)
                 page_records_all.extend(page_records)
 
-                update_screening_row(df01, df01.index[i], page_records)
+                update_screening_row(df01, i, page_records)
 
                 pdf_text_records = []
                 for p in pdf_records[:MAX_PDFS_PER_SCHOOL]:
@@ -266,8 +371,15 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
 
                 pdf_text_records_all.extend(pdf_text_records)
 
-                if df01.at[df01.index[i], "是否纳入正式证据提取"] == "是":
-                    school_rows = build_evidence_rows(df01.loc[df01.index[i]], page_records, pdf_text_records)
+                df02 = df02[
+                    ~(
+                        (df02["院校名称"] == school) &
+                        (df02["专业名称"] == major)
+                    )
+                ].copy()
+
+                if df01.at[i, "是否纳入正式证据提取"] == "是":
+                    school_rows = build_evidence_rows(df01.loc[i], page_records, pdf_text_records)
                     if school_rows:
                         df02_new = pd.DataFrame(school_rows)
                         df02 = pd.concat([df02, df02_new], ignore_index=True)
@@ -276,6 +388,12 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
                         ).reset_index(drop=True)
 
                 update_summary(df03, df02)
+
+                state["next_index"] = i + 1
+                state["processed_rows"] = i + 1
+                state["last_completed_school"] = school
+                state["last_completed_major"] = major
+                state["status"] = "running"
 
                 print(f"{i + 1}/{len(df01)} {school} - {major}")
 
@@ -288,7 +406,14 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
                     "错误": str(e),
                     "traceback": traceback.format_exc(),
                 })
+                state["next_index"] = i + 1
+                state["processed_rows"] = i + 1
+                state["last_completed_school"] = school
+                state["last_completed_major"] = major
+                state["status"] = "running"
                 print(f"ERROR {i + 1}/{len(df01)} {school} - {major}: {e}")
+
+            save_state(artifacts_dir, state)
 
             if (i + 1) % CHECKPOINT_EVERY == 0:
                 save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03)
@@ -298,9 +423,15 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
                 print(f"Checkpoint saved at row {i + 1}")
 
     finally:
-        driver.quit()
+        if driver is not None:
+            driver.quit()
 
     update_summary(df03, df02)
+
+    state["status"] = "completed"
+    state["next_index"] = len(df01)
+    state["processed_rows"] = len(df01)
+    save_state(artifacts_dir, state)
 
     save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03)
     save_csv_checkpoints(
