@@ -1,10 +1,15 @@
 import os
 import uuid
+import traceback
 import pandas as pd
 
 from .collector import init_driver, collect_for_school
 from .pdf_parser import download_pdf, extract_pdf_text
 from .scorer import score_evidence
+
+
+CHECKPOINT_EVERY = 5
+MAX_PDFS_PER_SCHOOL = 10
 
 
 def ensure_dir(path):
@@ -66,7 +71,7 @@ def update_screening_row(df01, i, page_records):
         df01.at[i, "是否官网确认开设"] = "否"
 
     for r in docs_pages:
-        text = f"{r['search_title']} {r['page_title']} {r['page_url']}"
+        text = f'{r["search_title"]} {r["page_title"]} {r["page_url"]}'
         if any(k in text for k in ["培养方案", "人才培养方案", "本科培养方案"]):
             df01.at[i, "是否找到培养方案"] = "是"
             if not df01.at[i, "培养方案链接"]:
@@ -96,19 +101,20 @@ def update_screening_row(df01, i, page_records):
             df01.at[i, "不纳入原因"] = "官网资料不足"
 
 
-def build_evidence_rows(df01_row, page_records, pdf_records, pdf_text_records):
+def build_evidence_rows(df01_row, page_records, pdf_text_records):
     rows = []
 
     for r in page_records:
         scored = score_evidence(r["page_text"], r["page_title"], r["page_url"])
         if scored["Predicted_Relevance_Score"] <= 0:
             continue
+
         rows.append({
             "院校ID": str(df01_row.get("院校ID", "")),
             "院校名称": str(df01_row.get("院校名称", "")),
             "专业名称": str(df01_row.get("专业名称", "")),
             "证据ID": str(uuid.uuid4())[:8],
-            "Evidence_Source_Type": f"web_{r['source_group']}",
+            "Evidence_Source_Type": f'web_{r["source_group"]}',
             "Search_Query": r["query"],
             "Evidence_Title": r["page_title"] or r["search_title"],
             "Evidence_URL": r["page_url"],
@@ -127,6 +133,7 @@ def build_evidence_rows(df01_row, page_records, pdf_records, pdf_text_records):
         scored = score_evidence(r["pdf_text"], r["pdf_label"], r["pdf_url"])
         if scored["Predicted_Relevance_Score"] <= 0:
             continue
+
         rows.append({
             "院校ID": str(df01_row.get("院校ID", "")),
             "院校名称": str(df01_row.get("院校名称", "")),
@@ -173,57 +180,7 @@ def update_summary(df03, df02):
         df03.at[i, "Predicted_GCP_Level"] = str(max(levels)) if levels else ""
 
 
-def run_pipeline(input_file, output_file, artifacts_dir):
-    ensure_dir(artifacts_dir)
-    ensure_dir(os.path.join(artifacts_dir, "pdfs"))
-    ensure_dir(os.path.join(artifacts_dir, "tables"))
-
-    sheet_names, df01, df02, df03 = load_template(input_file)
-
-    driver = init_driver()
-    new_rows = []
-    pdf_text_records_all = []
-    page_records_all = []
-
-    try:
-        for i in range(len(df01)):
-            school = str(df01.at[i, "院校名称"]).strip()
-            major = str(df01.at[i, "专业名称"]).strip()
-            if not school or not major:
-                continue
-
-            search_results, page_records, pdf_records = collect_for_school(driver, school, major, top_n=6)
-            page_records_all.extend(page_records)
-            update_screening_row(df01, i, page_records)
-
-            pdf_text_records = []
-            for p in pdf_records[:10]:
-                try:
-                    local_pdf = download_pdf(p["pdf_url"], os.path.join(artifacts_dir, "pdfs"))
-                    pdf_text = extract_pdf_text(local_pdf)
-                    pdf_text_records.append({
-                        **p,
-                        "local_pdf_path": local_pdf,
-                        "pdf_text": pdf_text[:12000],
-                    })
-                except Exception:
-                    continue
-
-            pdf_text_records_all.extend(pdf_text_records)
-            if df01.at[i, "是否纳入正式证据提取"] == "是":
-                new_rows.extend(build_evidence_rows(df01.loc[i], page_records, pdf_records, pdf_text_records))
-
-            print(f"{i + 1}/{len(df01)} {school} - {major}")
-    finally:
-        driver.quit()
-
-    if new_rows:
-        df02_new = pd.DataFrame(new_rows)
-        df02 = pd.concat([df02, df02_new], ignore_index=True)
-        df02 = df02.drop_duplicates(subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]).reset_index(drop=True)
-
-    update_summary(df03, df02)
-
+def save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03):
     with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
         for sheet in sheet_names:
             if sheet == "01_院校专业筛查主表":
@@ -235,5 +192,117 @@ def run_pipeline(input_file, output_file, artifacts_dir):
             else:
                 pd.read_excel(input_file, sheet_name=sheet).to_excel(writer, sheet_name=sheet, index=False)
 
-    pd.DataFrame(page_records_all).to_csv(os.path.join(artifacts_dir, "tables", "page_records.csv"), index=False, encoding="utf-8-sig")
-    pd.DataFrame(pdf_text_records_all).to_csv(os.path.join(artifacts_dir, "tables", "pdf_records.csv"), index=False, encoding="utf-8-sig")
+
+def save_csv_checkpoints(artifacts_dir, df01, df02, df03, page_records_all, pdf_text_records_all, error_rows):
+    tables_dir = os.path.join(artifacts_dir, "tables")
+    ensure_dir(tables_dir)
+
+    df01.to_csv(os.path.join(tables_dir, "df01_checkpoint.csv"), index=False, encoding="utf-8-sig")
+    df02.to_csv(os.path.join(tables_dir, "df02_checkpoint.csv"), index=False, encoding="utf-8-sig")
+    df03.to_csv(os.path.join(tables_dir, "df03_checkpoint.csv"), index=False, encoding="utf-8-sig")
+
+    pd.DataFrame(page_records_all).to_csv(
+        os.path.join(tables_dir, "page_records.csv"), index=False, encoding="utf-8-sig"
+    )
+    pd.DataFrame(pdf_text_records_all).to_csv(
+        os.path.join(tables_dir, "pdf_records.csv"), index=False, encoding="utf-8-sig"
+    )
+    pd.DataFrame(error_rows).to_csv(
+        os.path.join(tables_dir, "error_records.csv"), index=False, encoding="utf-8-sig"
+    )
+
+
+def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size=None):
+    ensure_dir(artifacts_dir)
+    ensure_dir(os.path.join(artifacts_dir, "pdfs"))
+    ensure_dir(os.path.join(artifacts_dir, "tables"))
+    ensure_dir(os.path.join(artifacts_dir, "logs"))
+
+    sheet_names, df01, df02, df03 = load_template(input_file)
+
+    if batch_size is not None:
+        df01 = df01.iloc[start_row:start_row + batch_size].copy()
+    elif start_row > 0:
+        df01 = df01.iloc[start_row:].copy()
+
+    driver = init_driver()
+
+    pdf_text_records_all = []
+    page_records_all = []
+    error_rows = []
+
+    try:
+        for i in range(len(df01)):
+            school = str(df01.at[df01.index[i], "院校名称"]).strip()
+            major = str(df01.at[df01.index[i], "专业名称"]).strip()
+
+            if not school or not major:
+                continue
+
+            try:
+                _, page_records, pdf_records = collect_for_school(driver, school, major, top_n=6)
+                page_records_all.extend(page_records)
+
+                update_screening_row(df01, df01.index[i], page_records)
+
+                pdf_text_records = []
+                for p in pdf_records[:MAX_PDFS_PER_SCHOOL]:
+                    try:
+                        local_pdf = download_pdf(p["pdf_url"], os.path.join(artifacts_dir, "pdfs"))
+                        pdf_text = extract_pdf_text(local_pdf)
+                        pdf_text_records.append({
+                            **p,
+                            "local_pdf_path": local_pdf,
+                            "pdf_text": pdf_text[:12000],
+                        })
+                    except Exception as e:
+                        error_rows.append({
+                            "院校名称": school,
+                            "专业名称": major,
+                            "阶段": "pdf_download_or_parse",
+                            "链接": p.get("pdf_url", ""),
+                            "错误": str(e),
+                        })
+
+                pdf_text_records_all.extend(pdf_text_records)
+
+                if df01.at[df01.index[i], "是否纳入正式证据提取"] == "是":
+                    school_rows = build_evidence_rows(df01.loc[df01.index[i]], page_records, pdf_text_records)
+                    if school_rows:
+                        df02_new = pd.DataFrame(school_rows)
+                        df02 = pd.concat([df02, df02_new], ignore_index=True)
+                        df02 = df02.drop_duplicates(
+                            subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]
+                        ).reset_index(drop=True)
+
+                update_summary(df03, df02)
+
+                print(f"{i + 1}/{len(df01)} {school} - {major}")
+
+            except Exception as e:
+                error_rows.append({
+                    "院校名称": school,
+                    "专业名称": major,
+                    "阶段": "school_pipeline",
+                    "链接": "",
+                    "错误": str(e),
+                    "traceback": traceback.format_exc(),
+                })
+                print(f"ERROR {i + 1}/{len(df01)} {school} - {major}: {e}")
+
+            if (i + 1) % CHECKPOINT_EVERY == 0:
+                save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03)
+                save_csv_checkpoints(
+                    artifacts_dir, df01, df02, df03, page_records_all, pdf_text_records_all, error_rows
+                )
+                print(f"Checkpoint saved at row {i + 1}")
+
+    finally:
+        driver.quit()
+
+    update_summary(df03, df02)
+
+    save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03)
+    save_csv_checkpoints(
+        artifacts_dir, df01, df02, df03, page_records_all, pdf_text_records_all, error_rows
+    )
