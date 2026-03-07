@@ -4,18 +4,16 @@ import uuid
 import traceback
 import pandas as pd
 
-from .collector import init_driver, collect_for_school
+# 适配新版 DuckDuckGo 防封锁引擎
+from .collector import BrowserCollector, build_queries
 from .pdf_parser import download_pdf, extract_pdf_text
 from .scorer import score_evidence
-
 
 CHECKPOINT_EVERY = 5
 MAX_PDFS_PER_SCHOOL = 10
 
-
 def ensure_dir(path):
     os.makedirs(path, exist_ok=True)
-
 
 def ensure_columns(df, columns):
     for col in columns:
@@ -23,7 +21,6 @@ def ensure_columns(df, columns):
             df[col] = ""
         df[col] = df[col].fillna("").astype(str)
     return df
-
 
 def load_template(input_file):
     xls = pd.ExcelFile(input_file)
@@ -53,14 +50,12 @@ def load_template(input_file):
 
     return xls.sheet_names, df01, df02, df03
 
-
 def make_key(df, school_col="院校名称", major_col="专业名称"):
     return (
         df[school_col].fillna("").astype(str).str.strip()
         + "||"
         + df[major_col].fillna("").astype(str).str.strip()
     )
-
 
 def slice_batch_tables(df01_full, df03_full, start_row=0, batch_size=None):
     if batch_size is not None:
@@ -76,7 +71,6 @@ def slice_batch_tables(df01_full, df03_full, start_row=0, batch_size=None):
     df01_batch = df01_batch.reset_index(drop=True)
     df03_batch = df03_batch.reset_index(drop=True)
     return df01_batch, df03_batch
-
 
 def update_screening_row(df01, i, page_records):
     if not page_records:
@@ -124,7 +118,6 @@ def update_screening_row(df01, i, page_records):
         df01.at[i, "是否纳入正式证据提取"] = "否"
         if not df01.at[i, "不纳入原因"]:
             df01.at[i, "不纳入原因"] = "官网资料不足"
-
 
 def build_evidence_rows(df01_row, page_records, pdf_text_records):
     rows = []
@@ -181,7 +174,6 @@ def build_evidence_rows(df01_row, page_records, pdf_text_records):
 
     return rows
 
-
 def update_summary(df03, df02):
     for i in range(len(df03)):
         school = str(df03.at[i, "院校名称"]).strip()
@@ -204,7 +196,6 @@ def update_summary(df03, df02):
         levels = [int(x) for x in group["Predicted_GCP_Level"].astype(str).tolist() if x.isdigit()]
         df03.at[i, "Predicted_GCP_Level"] = str(max(levels)) if levels else ""
 
-
 def save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03):
     with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
         for sheet in sheet_names:
@@ -217,29 +208,18 @@ def save_checkpoint(output_file, input_file, sheet_names, df01, df02, df03):
             else:
                 pd.read_excel(input_file, sheet_name=sheet).to_excel(writer, sheet_name=sheet, index=False)
 
-
 def save_csv_checkpoints(artifacts_dir, df01, df02, df03, page_records_all, pdf_text_records_all, error_rows):
     tables_dir = os.path.join(artifacts_dir, "tables")
     ensure_dir(tables_dir)
-
     df01.to_csv(os.path.join(tables_dir, "df01_checkpoint.csv"), index=False, encoding="utf-8-sig")
     df02.to_csv(os.path.join(tables_dir, "df02_checkpoint.csv"), index=False, encoding="utf-8-sig")
     df03.to_csv(os.path.join(tables_dir, "df03_checkpoint.csv"), index=False, encoding="utf-8-sig")
-
-    pd.DataFrame(page_records_all).to_csv(
-        os.path.join(tables_dir, "page_records.csv"), index=False, encoding="utf-8-sig"
-    )
-    pd.DataFrame(pdf_text_records_all).to_csv(
-        os.path.join(tables_dir, "pdf_records.csv"), index=False, encoding="utf-8-sig"
-    )
-    pd.DataFrame(error_rows).to_csv(
-        os.path.join(tables_dir, "error_records.csv"), index=False, encoding="utf-8-sig"
-    )
-
+    pd.DataFrame(page_records_all).to_csv(os.path.join(tables_dir, "page_records.csv"), index=False, encoding="utf-8-sig")
+    pd.DataFrame(pdf_text_records_all).to_csv(os.path.join(tables_dir, "pdf_records.csv"), index=False, encoding="utf-8-sig")
+    pd.DataFrame(error_rows).to_csv(os.path.join(tables_dir, "error_records.csv"), index=False, encoding="utf-8-sig")
 
 def state_file_path(artifacts_dir):
     return os.path.join(artifacts_dir, "logs", "checkpoint_state.json")
-
 
 def load_json(path, default):
     if os.path.exists(path):
@@ -247,12 +227,10 @@ def load_json(path, default):
             return json.load(f)
     return default
 
-
 def save_state(artifacts_dir, state):
     ensure_dir(os.path.join(artifacts_dir, "logs"))
     with open(state_file_path(artifacts_dir), "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-
 
 def load_existing_batch_checkpoint(artifacts_dir):
     tables_dir = os.path.join(artifacts_dir, "tables")
@@ -282,9 +260,38 @@ def load_existing_batch_checkpoint(artifacts_dir):
         error_rows = pd.read_csv(err_path, dtype=str).fillna("").to_dict("records")
 
     state = load_json(state_file_path(artifacts_dir), {})
-
     return df01, df02, df03, page_records_all, pdf_text_records_all, error_rows, state
 
+# ======== 新增：完美适配原版接口的无头抓取逻辑 ========
+def collect_for_school_adapted(driver, school, major, top_n=6):
+    queries = build_queries(school, major)
+    page_records = []
+    pdf_records = []
+    
+    for q_type, q_str in queries.items():
+        results = driver.search(q_str, top_n=top_n)
+        
+        # 兼容 update_screening_row 的逻辑区分
+        group_name = "official" if q_type == "官网链接" else "docs"
+        
+        for r in results:
+            text, title, pdfs = driver.fetch_page_text(r["url"])
+            page_records.append({
+                "source_group": group_name,
+                "query": q_str,
+                "search_title": r["title"],
+                "page_title": title,
+                "page_url": r["url"],
+                "page_text": text
+            })
+            for pdf in pdfs:
+                pdf_records.append({
+                    "source_group": q_type,
+                    "pdf_label": r["title"],
+                    "pdf_url": pdf
+                })
+    return queries, page_records, pdf_records
+# ========================================================
 
 def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size=None):
     ensure_dir(artifacts_dir)
@@ -332,7 +339,8 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
     driver = None
 
     try:
-        driver = init_driver()
+        # 使用新引擎初始化
+        driver = BrowserCollector()
 
         for i in range(next_index, len(df01)):
             school = str(df01.at[i, "院校名称"]).strip()
@@ -345,11 +353,11 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
                 continue
 
             try:
-                _, page_records, pdf_records = collect_for_school(driver, school, major, top_n=6)
+                # 调用适配器
+                _, page_records, pdf_records = collect_for_school_adapted(driver, school, major, top_n=6)
                 print(f"[PIPELINE] school={school} major={major} page_records={len(page_records)} pdf_records={len(pdf_records)}")
 
                 page_records_all.extend(page_records)
-
                 update_screening_row(df01, i, page_records)
 
                 pdf_text_records = []
@@ -426,7 +434,7 @@ def run_pipeline(input_file, output_file, artifacts_dir, start_row=0, batch_size
 
     finally:
         if driver is not None:
-            driver.quit()
+            driver.close()
 
     update_summary(df03, df02)
 
