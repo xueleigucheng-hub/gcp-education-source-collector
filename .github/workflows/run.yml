@@ -2,15 +2,34 @@ name: Collect GCP Education Source Data
 
 on:
   workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "每批处理多少条"
+        required: false
+        default: "30"
+      force_rerun_all:
+        description: "是否强制重跑全部批次(true/false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gcp-education-collection-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.make_matrix.outputs.matrix }}
+      has_batches: ${{ steps.make_matrix.outputs.has_batches }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -24,52 +43,79 @@ jobs:
 
       - name: Build batch matrix
         id: make_matrix
+        env:
+          BATCH_SIZE: ${{ github.event.inputs.batch_size }}
+          FORCE_RERUN_ALL: ${{ github.event.inputs.force_rerun_all }}
         run: |
           python - <<'PY'
+          import os
           import json
           import math
           import pandas as pd
 
           file = "GCP教育研究_最终数据模板.xlsx"
+          batch_size = int(os.getenv("BATCH_SIZE", "30"))
+          force_rerun_all = os.getenv("FORCE_RERUN_ALL", "false").lower() == "true"
+
           df = pd.read_excel(file, sheet_name="01_院校专业筛查主表")
           df = df[df["院校名称"].notna() & df["专业名称"].notna()].copy()
 
-          batch_size = 30
           total = len(df)
           batch_count = math.ceil(total / batch_size)
 
           batches = []
           for i in range(batch_count):
+              batch_id = i + 1
               start_row = i * batch_size
               end_row = min((i + 1) * batch_size, total)
-              batches.append({
-                  "batch_id": i + 1,
-                  "start_row": start_row,
-                  "batch_size": batch_size,
-                  "end_row": end_row
-              })
+
+              state_path = f"checkpoints/batch_{batch_id:03d}/logs/checkpoint_state.json"
+              completed = False
+              if (not force_rerun_all) and os.path.exists(state_path):
+                  try:
+                      with open(state_path, "r", encoding="utf-8") as f:
+                          state = json.load(f)
+                      completed = state.get("status") == "completed"
+                  except Exception:
+                      completed = False
+
+              if not completed or force_rerun_all:
+                  batches.append({
+                      "batch_id": batch_id,
+                      "start_row": start_row,
+                      "batch_size": batch_size,
+                      "end_row": end_row
+                  })
 
           matrix = {"include": batches}
           with open("matrix.json", "w", encoding="utf-8") as f:
               json.dump(matrix, f, ensure_ascii=False)
 
-          print(json.dumps(matrix, ensure_ascii=False))
-          PY
+          has_batches = "true" if len(batches) > 0 else "false"
 
-          echo "matrix=$(cat matrix.json)" >> $GITHUB_OUTPUT
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps(matrix, ensure_ascii=False)}\n")
+              f.write(f"has_batches={has_batches}\n")
+
+          print(json.dumps(matrix, ensure_ascii=False))
+          print("has_batches =", has_batches)
+          PY
 
   collect:
     needs: prepare
+    if: needs.prepare.outputs.has_batches == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -88,43 +134,55 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Prepare batch directories
+        run: |
+          mkdir -p checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}
+
       - name: Run batch
         env:
           PYTHONUNBUFFERED: "1"
           START_ROW: ${{ matrix.start_row }}
           BATCH_SIZE: ${{ matrix.batch_size }}
-          OUTPUT_FILE: batch_${{ matrix.batch_id }}.xlsx
-          ARTIFACTS_DIR: artifacts_batch_${{ matrix.batch_id }}
+          OUTPUT_FILE: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}/batch_${{ format('{0:03d}', matrix.batch_id) }}.xlsx
+          ARTIFACTS_DIR: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}
         run: |
           echo "Running batch ${{ matrix.batch_id }}: rows ${{ matrix.start_row }} to ${{ matrix.end_row }}"
           python main.py
 
-      - name: Upload batch result
+      - name: Upload batch artifact
         uses: actions/upload-artifact@v4
         with:
-          name: batch_${{ matrix.batch_id }}_excel
-          path: batch_${{ matrix.batch_id }}.xlsx
+          name: batch_${{ format('{0:03d}', matrix.batch_id) }}
+          path: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}/
           retention-days: 30
 
-      - name: Upload batch artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: batch_${{ matrix.batch_id }}_artifacts
-          path: artifacts_batch_${{ matrix.batch_id }}/
-          retention-days: 30
+      - name: Commit checkpoint back to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add checkpoints/
+          if git diff --cached --quiet; then
+            echo "No checkpoint changes to commit."
+          else
+            git commit -m "checkpoint: batch ${{ matrix.batch_id }}"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push origin HEAD:"${GITHUB_REF_NAME}"
+          fi
 
   merge:
-    needs: collect
-    runs-on: ubuntu-latest
+    needs: [prepare, collect]
     if: always()
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Download all batch excels
-        uses: actions/download-artifact@v4
         with:
-          path: downloaded_artifacts
+          fetch-depth: 0
+
+      - name: Pull latest checkpoints
+        run: |
+          git pull origin "${GITHUB_REF_NAME}" || true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -136,38 +194,58 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas openpyxl
 
-      - name: Merge batch files
+      - name: Merge completed batch files
         run: |
           python - <<'PY'
+          import os
           import glob
+          import json
           import pandas as pd
 
-          batch_files = sorted(glob.glob("downloaded_artifacts/batch_*_excel/*.xlsx"))
-          if not batch_files:
-              raise SystemExit("No batch excel files found.")
+          batch_dirs = sorted(glob.glob("checkpoints/batch_*"))
+          completed_files = []
+
+          for d in batch_dirs:
+              state_path = os.path.join(d, "logs", "checkpoint_state.json")
+              xlsx_files = glob.glob(os.path.join(d, "batch_*.xlsx"))
+              if not os.path.exists(state_path) or not xlsx_files:
+                  continue
+
+              try:
+                  with open(state_path, "r", encoding="utf-8") as f:
+                      state = json.load(f)
+                  if state.get("status") == "completed":
+                      completed_files.append(xlsx_files[0])
+              except Exception:
+                  continue
+
+          if not completed_files:
+              raise SystemExit("No completed batch excel files found.")
 
           df01_all = []
           df02_all = []
           df03_all = []
 
-          for f in batch_files:
-              try:
-                  df01 = pd.read_excel(f, sheet_name="01_院校专业筛查主表")
-                  df02 = pd.read_excel(f, sheet_name="02_GCP证据提取表")
-                  df03 = pd.read_excel(f, sheet_name="03_学校专业最终判定表")
-                  df01_all.append(df01)
-                  df02_all.append(df02)
-                  df03_all.append(df03)
-              except Exception as e:
-                  print(f"Skip {f}: {e}")
+          for f in completed_files:
+              df01 = pd.read_excel(f, sheet_name="01_院校专业筛查主表", dtype=str).fillna("")
+              df02 = pd.read_excel(f, sheet_name="02_GCP证据提取表", dtype=str).fillna("")
+              df03 = pd.read_excel(f, sheet_name="03_学校专业最终判定表", dtype=str).fillna("")
 
-          out01 = pd.concat(df01_all, ignore_index=True).drop_duplicates()
+              df01_all.append(df01)
+              df02_all.append(df02)
+              df03_all.append(df03)
+
+          out01 = pd.concat(df01_all, ignore_index=True).drop_duplicates(
+              subset=["院校名称", "专业名称"]
+          ).reset_index(drop=True)
+
           out02 = pd.concat(df02_all, ignore_index=True).drop_duplicates(
               subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]
-          )
+          ).reset_index(drop=True)
+
           out03 = pd.concat(df03_all, ignore_index=True).drop_duplicates(
               subset=["院校名称", "专业名称"]
-          )
+          ).reset_index(drop=True)
 
           output = "GCP教育研究_最终数据模板_自动补充版_合并.xlsx"
           with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -176,6 +254,7 @@ jobs:
               out03.to_excel(writer, sheet_name="03_学校专业最终判定表", index=False)
 
           print(f"Merged file created: {output}")
+          print(f"Completed batches: {len(completed_files)}")
           PY
 
       - name: Upload merged result
@@ -184,3 +263,17 @@ jobs:
           name: GCP教育研究_自动补充结果_合并版
           path: GCP教育研究_最终数据模板_自动补充版_合并.xlsx
           retention-days: 30
+
+      - name: Commit merged file back to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add GCP教育研究_最终数据模板_自动补充版_合并.xlsx
+          if git diff --cached --quiet; then
+            echo "No merged file changes to commit."
+          else
+            git commit -m "update merged result"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push origin HEAD:"${GITHUB_REF_NAME}"
+          fi
