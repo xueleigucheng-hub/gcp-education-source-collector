@@ -69,8 +69,9 @@ jobs:
               start_row = i * batch_size
               end_row = min((i + 1) * batch_size, total)
 
-              state_path = f"checkpoints/batch_{batch_id:03d}/logs/checkpoint_state.json"
+              state_path = f"checkpoints/batch_{batch_id}/logs/checkpoint_state.json"
               completed = False
+
               if (not force_rerun_all) and os.path.exists(state_path):
                   try:
                       with open(state_path, "r", encoding="utf-8") as f:
@@ -79,7 +80,7 @@ jobs:
                   except Exception:
                       completed = False
 
-              if not completed or force_rerun_all:
+              if force_rerun_all or (not completed):
                   batches.append({
                       "batch_id": batch_id,
                       "start_row": start_row,
@@ -88,14 +89,11 @@ jobs:
                   })
 
           matrix = {"include": batches}
-          with open("matrix.json", "w", encoding="utf-8") as f:
-              json.dump(matrix, f, ensure_ascii=False)
-
           has_batches = "true" if len(batches) > 0 else "false"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"matrix={json.dumps(matrix, ensure_ascii=False)}\n")
-              f.write(f"has_batches={has_batches}\n")
+              f.write("matrix=" + json.dumps(matrix, ensure_ascii=False) + "\n")
+              f.write("has_batches=" + has_batches + "\n")
 
           print(json.dumps(matrix, ensure_ascii=False))
           print("has_batches =", has_batches)
@@ -136,15 +134,15 @@ jobs:
 
       - name: Prepare batch directories
         run: |
-          mkdir -p checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}
+          mkdir -p checkpoints/batch_${{ matrix.batch_id }}
 
       - name: Run batch
         env:
           PYTHONUNBUFFERED: "1"
           START_ROW: ${{ matrix.start_row }}
           BATCH_SIZE: ${{ matrix.batch_size }}
-          OUTPUT_FILE: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}/batch_${{ format('{0:03d}', matrix.batch_id) }}.xlsx
-          ARTIFACTS_DIR: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}
+          OUTPUT_FILE: checkpoints/batch_${{ matrix.batch_id }}/batch_${{ matrix.batch_id }}.xlsx
+          ARTIFACTS_DIR: checkpoints/batch_${{ matrix.batch_id }}
         run: |
           echo "Running batch ${{ matrix.batch_id }}: rows ${{ matrix.start_row }} to ${{ matrix.end_row }}"
           python main.py
@@ -152,8 +150,8 @@ jobs:
       - name: Upload batch artifact
         uses: actions/upload-artifact@v4
         with:
-          name: batch_${{ format('{0:03d}', matrix.batch_id) }}
-          path: checkpoints/batch_${{ format('{0:03d}', matrix.batch_id) }}/
+          name: batch_${{ matrix.batch_id }}
+          path: checkpoints/batch_${{ matrix.batch_id }}/
           retention-days: 30
 
       - name: Commit checkpoint back to repository
@@ -208,6 +206,7 @@ jobs:
           for d in batch_dirs:
               state_path = os.path.join(d, "logs", "checkpoint_state.json")
               xlsx_files = glob.glob(os.path.join(d, "batch_*.xlsx"))
+
               if not os.path.exists(state_path) or not xlsx_files:
                   continue
 
