@@ -134,7 +134,7 @@ jobs:
 
       - name: Prepare batch directories
         run: |
-          mkdir -p checkpoints/batch_${{ matrix.batch_id }}
+          mkdir -p checkpoints/batch_${{ matrix.batch_id }}/logs
 
       - name: Run batch
         env:
@@ -154,18 +154,26 @@ jobs:
           path: checkpoints/batch_${{ matrix.batch_id }}/
           retention-days: 30
 
-      - name: Commit checkpoint back to repository
+      - name: Commit checkpoint back to repository (with conflict retry)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add checkpoints/
+          
           if git diff --cached --quiet; then
             echo "No checkpoint changes to commit."
           else
             git commit -m "checkpoint: batch ${{ matrix.batch_id }}"
-            git pull --rebase origin "${GITHUB_REF_NAME}" || true
-            git push origin HEAD:"${GITHUB_REF_NAME}"
+            # 增加随机等待和重试机制，防止多台机器同时Push产生冲突
+            for i in {1..5}; do
+              git pull --rebase origin "${GITHUB_REF_NAME}" || true
+              if git push origin HEAD:"${GITHUB_REF_NAME}"; then
+                echo "Push successful"
+                break
+              fi
+              echo "Push failed due to conflict, retrying in a few seconds..."
+              sleep $((RANDOM % 5 + 3))
+            done
           fi
 
   merge:
@@ -219,11 +227,10 @@ jobs:
                   continue
 
           if not completed_files:
-              raise SystemExit("No completed batch excel files found.")
+              print("No completed batch excel files found to merge.")
+              exit(0)
 
-          df01_all = []
-          df02_all = []
-          df03_all = []
+          df01_all, df02_all, df03_all = [], [], []
 
           for f in completed_files:
               df01 = pd.read_excel(f, sheet_name="01_院校专业筛查主表", dtype=str).fillna("")
@@ -234,17 +241,9 @@ jobs:
               df02_all.append(df02)
               df03_all.append(df03)
 
-          out01 = pd.concat(df01_all, ignore_index=True).drop_duplicates(
-              subset=["院校名称", "专业名称"]
-          ).reset_index(drop=True)
-
-          out02 = pd.concat(df02_all, ignore_index=True).drop_duplicates(
-              subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]
-          ).reset_index(drop=True)
-
-          out03 = pd.concat(df03_all, ignore_index=True).drop_duplicates(
-              subset=["院校名称", "专业名称"]
-          ).reset_index(drop=True)
+          out01 = pd.concat(df01_all, ignore_index=True).drop_duplicates(subset=["院校名称", "专业名称"]).reset_index(drop=True)
+          out02 = pd.concat(df02_all, ignore_index=True).drop_duplicates(subset=["院校名称", "专业名称", "Evidence_Title", "Evidence_URL"]).reset_index(drop=True)
+          out03 = pd.concat(df03_all, ignore_index=True).drop_duplicates(subset=["院校名称", "专业名称"]).reset_index(drop=True)
 
           output = "GCP教育研究_最终数据模板_自动补充版_合并.xlsx"
           with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -267,7 +266,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add GCP教育研究_最终数据模板_自动补充版_合并.xlsx
           if git diff --cached --quiet; then
             echo "No merged file changes to commit."
