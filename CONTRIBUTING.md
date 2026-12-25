@@ -1,24 +1,9 @@
-# Contributing to [Your Project Name]
+# Contributing to GCP Education Source Collector
 
-First off, thank you for considering contributing to our educational data framework! It's people like you that make open source such a great community to learn, inspire, and create.
+Run `python -m pip install -r requirements.txt` and `python -m unittest discover -s tests -v` from the repository root.
 
-## How Can I Contribute?
+For a bug report, provide your Python version, operating system, mode, a minimal fictional input, the observed status and the expected status. Include the PDF page number or HTML fragment when relevant. Remove personal details, credentials and unpublished records.
 
-### Reporting Bugs
-If you find a bug, please create an Issue and include:
-* Your operating system and Python version.
-* The expected behavior vs. the actual behavior.
-* Steps to reproduce the issue.
+For parser changes, add a small synthetic example. For scoring changes, include both a relevant passage and a near miss. Keep automated tests independent of search engines. Explain any change to column names, cache identity or human review fields.
 
-### Suggesting Enhancements
-We welcome ideas for new educational data sources or better parsing methods. Open an Issue tagged with `enhancement` to discuss your idea before writing code.
-
-### Pull Requests
-1. Fork the repo and create your branch from `main`.
-2. Ensure your code follows PEP 8 style guidelines.
-3. If you've added code that should be tested, add tests.
-4. Update the `README.md` if necessary.
-5. Issue that pull request!
-
-## Code of Conduct
-Please note that this project is released with a Contributor Code of Conduct. By participating in this project you agree to abide by its terms. Be respectful and collaborative.
+Open a pull request against main with the test command and result. Do not commit collected documents, review workbooks or cached results.

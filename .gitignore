@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+artifacts/
+checkpoints/
+~$*
+*.xlsx
+!GCP教育研究_最终数据模板.xlsx
+*.pdf
+*.log
+.env
+local-sources*.csv

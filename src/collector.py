@@ -1,11 +1,114 @@
-from urllib.parse import urlparse, quote
+"""Bounded requests to public university sites, or replay of local files."""
+import re
 import time
-from bs4 import BeautifulSoup
-import requests
-import urllib3
+from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
-# 禁用由于部分高校网站 SSL 证书过期导致的红色警告刷屏
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import requests
+from bs4 import BeautifulSoup
+
+from .pdf_parser import read_pages
+
+LIMIT = 20 * 1024 * 1024
+SEARCH = (
+    ("https://lite.qwant.com/?q=", ".result h2 a[href]"),
+    ("https://search.yahoo.com/search?p=", ".algo h3 a[href]"),
+)
+
+
+def university_url(href, base=""):
+    url = urldefrag(urljoin(base, href.strip()))[0]
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or parsed.username is not None
+            or not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+edu\.cn", parsed.netloc, re.I)):
+        raise ValueError("仅允许高校 edu.cn 域名")
+    return url
+
+
+def parse_document(data, url, content_type=""):
+    if data.startswith(b"%PDF-") or "application/pdf" in content_type or urlsplit(url).path.lower().endswith(".pdf"):
+        pages, notes = read_pages(data)
+        return "PDF", "", pages, [], notes
+    if content_type and not any(x in content_type for x in ("text/html", "application/xhtml")):
+        raise ValueError(f"不支持的文件类型 {content_type}")
+    soup = BeautifulSoup(data, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    for tag in soup.select("head, script, style, nav, footer, noscript"):
+        tag.decompose()
+    links = []
+    for anchor in soup.select("a[href]"):
+        href = anchor["href"]
+        if ".pdf" not in href.lower():
+            continue
+        try:
+            link = university_url(href, url)
+        except ValueError:
+            continue
+        if link not in links:
+            links.append(link)
+    text = soup.get_text(" ", strip=True)
+    if not text:
+        raise ValueError("HTML 无正文")
+    return "HTML", title, [(None, text)], links, []
+
+
+class BrowserCollector:
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "GCP-Education-Source-Collector/2.0"})
+        self.last_request = 0.0
+
+    def close(self):
+        self.session.close()
+
+    def _get(self, url, search=False):
+        """Check every redirect before sending a new request."""
+        for _ in range(5):
+            time.sleep(max(0, self.last_request + 1.5 - time.monotonic()))
+            self.last_request = time.monotonic()
+            with self.session.get(url, timeout=(5, 20), stream=True, allow_redirects=False) as r:
+                if r.is_redirect:
+                    if search:
+                        raise ValueError("搜索端点发生跳转")
+                    url = university_url(r.headers["Location"], url)
+                    continue
+                r.raise_for_status()
+                content = bytearray()
+                for part in r.iter_content(65536):
+                    content.extend(part)
+                    if len(content) > LIMIT:
+                        raise ValueError("文件超过 20 MiB")
+                return bytes(content), url, r.headers.get("Content-Type", "").lower()
+        raise ValueError("重定向次数过多")
+
+    def fetch(self, url):
+        return self._get(university_url(url))
+
+    def search(self, query, top_n=6):
+        from urllib.parse import quote_plus
+
+        errors = []
+        for endpoint, selector in SEARCH:
+            try:
+                data, _, _ = self._get(endpoint + quote_plus(query), search=True)
+                urls = []
+                for link in BeautifulSoup(data, "html.parser").select(selector):
+                    href = link["href"]
+                    redirect = re.search(r"/RU=([^/]+)/", href)
+                    if redirect:
+                        href = unquote(redirect.group(1))
+                    try:
+                        target = university_url(href, "https://search.yahoo.com/")
+                    except ValueError:
+                        continue
+                    if target not in urls:
+                        urls.append(target)
+                if urls:
+                    return urls[:top_n]
+                errors.append("未返回可解析的高校链接")
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(str(exc))
+        raise ValueError(" / ".join(errors))
+
 
 def build_queries(university_name: str, major_name: str):
     return {
@@ -17,90 +120,3 @@ def build_queries(university_name: str, major_name: str):
         "GCP线索2": f'{university_name} {major_name} ("临床试验" OR "药物临床试验" OR "临床研究") ("课程" OR "培养方案" OR "教学大纲") site:edu.cn',
         "GCP线索3": f'{university_name} {major_name} ("临床药理学" OR "新药研发" OR "药物评价" OR "药事管理" OR "药品注册") ("课程" OR "教学大纲") site:edu.cn',
     }
-
-class BrowserCollector:
-    def __init__(self):
-        # 彻底抛弃各种笨重的浏览器和第三方搜索库，使用最轻量、最稳定的原生 HTTP 请求
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
-        })
-
-    def close(self):
-        self.session.close()
-
-    def search(self, query: str, top_n: int = 8):
-        rows = []
-        
-        # 方案 A：Qwant Lite (针对老式浏览器设计的极简搜索引擎，对云端 IP 绝对友好，无拦截)
-        url_qwant = f"https://lite.qwant.com/?q={quote(query)}&t=web"
-        try:
-            response = self.session.get(url_qwant, timeout=15)
-            soup = BeautifulSoup(response.text, "lxml")
-            for article in soup.select(".result")[:top_n]:
-                a_tag = article.select_one("h2 a")
-                if not a_tag: continue
-                title = a_tag.get_text(" ", strip=True)
-                href = a_tag.get("href", "")
-                snippet_box = article.select_one(".result-snippet")
-                snippet = snippet_box.get_text(" ", strip=True) if snippet_box else ""
-                rows.append({"title": title, "url": href, "snippet": snippet})
-            
-            if rows:
-                time.sleep(1.5)  # 礼貌性延迟
-                return rows
-        except Exception:
-            pass # 如果 A 方案波动，静默切换到 B 方案
-
-        # 方案 B：Yahoo Search (作为坚固的底层防线，数据量大且抗封锁)
-        url_yahoo = f"https://search.yahoo.com/search?p={quote(query)}"
-        try:
-            response = self.session.get(url_yahoo, timeout=15)
-            soup = BeautifulSoup(response.text, "lxml")
-            for div in soup.select(".algo")[:top_n]:
-                h3 = div.find("h3")
-                if not h3: continue
-                a_tag = h3.find("a")
-                if not a_tag: continue
-                title = a_tag.get_text(" ", strip=True)
-                href = a_tag.get("href", "")
-                snippet_box = div.select_one(".compText")
-                snippet = snippet_box.get_text(" ", strip=True) if snippet_box else ""
-                rows.append({"title": title, "url": href, "snippet": snippet})
-            time.sleep(1.5)
-        except Exception:
-            pass
-
-        return rows
-
-    def fetch_page_text(self, url: str):
-        try:
-            if url.startswith("//"):
-                url = "https:" + url
-            
-            # 直接直连高校官网抓取，高校官网通常不会拦截 GitHub
-            response = self.session.get(url, timeout=15, verify=False)
-            response.raise_for_status()
-            response.encoding = response.apparent_encoding # 自动修复中文乱码
-            
-            html = response.text
-            soup = BeautifulSoup(html, "lxml")
-            text = soup.get_text(" ", strip=True)
-            title = soup.title.get_text(strip=True) if soup.title else ""
-            
-            pdf_links = []
-            for a in soup.select("a[href]"):
-                href = a.get("href")
-                if href and (".pdf" in href.lower()):
-                    if href.startswith("/"):
-                        parsed = urlparse(url)
-                        href = f"{parsed.scheme}://{parsed.netloc}{href}"
-                    elif not href.startswith("http"):
-                        href = url.rstrip("/") + "/" + href
-                    pdf_links.append(href)
-            return text, title, list(set(pdf_links))
-        except Exception:
-            # 遇到死链或拒绝访问的破旧官网，直接跳过，绝不让程序崩溃
-            return "", "", []

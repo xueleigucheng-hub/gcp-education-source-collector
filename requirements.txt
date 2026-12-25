@@ -1,8 +1,4 @@
-pandas
-openpyxl
-selenium
-webdriver-manager
-requests
-beautifulsoup4
-PyMuPDF
-lxml
+beautifulsoup4>=4.12,<5
+openpyxl>=3.1.5,<4
+pypdf>=6.5,<7
+requests>=2.32.4,<3

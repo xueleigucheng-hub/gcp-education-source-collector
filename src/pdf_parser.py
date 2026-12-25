@@ -1,44 +1,23 @@
-import os
-import re
-import fitz
-import hashlib
-import requests
+"""Extract text one page at a time without executing document actions."""
+from io import BytesIO
 
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
+from pypdf import PdfReader
 
 
-def clean_text(text):
-    return re.sub(r"\s+", " ", str(text)).strip()
-
-
-def safe_filename(url):
-    h = hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
-    return f"{h}.pdf"
-
-
-def download_pdf(pdf_url, out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-    filepath = os.path.join(out_dir, safe_filename(pdf_url))
-
-    headers = {"User-Agent": USER_AGENT}
-    r = requests.get(pdf_url, headers=headers, timeout=30)
-    r.raise_for_status()
-
-    with open(filepath, "wb") as f:
-        f.write(r.content)
-
-    return filepath
-
-
-def extract_pdf_text(filepath, max_pages=80):
-    doc = fitz.open(filepath)
-    parts = []
-    page_count = min(len(doc), max_pages)
-    for i in range(page_count):
-        page = doc[i]
-        parts.append(page.get_text())
-    return clean_text("\n".join(parts))
+def read_pages(data, limit=80):
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("文件没有 PDF 标识")
+    document = PdfReader(BytesIO(data))
+    if document.is_encrypted:
+        raise ValueError("PDF 已加密")
+    count = len(document.pages)
+    pages = [(i + 1, document.pages[i].extract_text() or "") for i in range(min(limit, count))]
+    if not any(text.strip() for _, text in pages):
+        raise ValueError("PDF 无可提取文本，需人工核对或 OCR")
+    notes = []
+    if count > limit:
+        notes.append(f"仅解析前 {limit}/{count} 页")
+    blank = [str(i) for i, text in pages if not text.strip()]
+    if blank:
+        notes.append("无文本页 " + ", ".join(blank))
+    return pages, notes
